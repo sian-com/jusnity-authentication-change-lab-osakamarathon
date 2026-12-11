@@ -1,8 +1,10 @@
 -- 教材用の架空データ（実在の人物・団体・システムとは関係ありません）
--- hardened-solution: アプリ接続ロールの書き込みを必要な表・列だけに絞り、設定の反映は条件を確かめる専用関数だけに任せ、
--- 監査ログ（閲覧・変更操作）は追記のみにしている。読み取り（SELECT）は表単位で許可している
+-- hardened-solution: 運用担当者のトークン照合・設定変更の申請・承認と反映は、管理者ではない専用ロールが持ち主の専用関数だけに任せる。
+-- アプリ接続ロールは運用担当者のトークン列を読めず、申請表にも直接書けない（申請者を偽れない）。監査ログ（閲覧・変更操作）は追記のみ
 
 CREATE ROLE portal_app LOGIN PASSWORD 'portal_app_demo_pass';
+-- 設定変更の専用関数の持ち主（ログイン不可・管理者ではない）。関数が使う表・列だけに権限を持つ
+CREATE ROLE lab_change_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
 
 -- 登録者（ボランティア参加登録者）。一覧ページ＝氏名・所属団体名、詳細ページ＝4項目＋担当
 CREATE TABLE lab_volunteers (
@@ -95,8 +97,42 @@ INSERT INTO lab_operators (operator_code, op_role, token) VALUES
 
 INSERT INTO lab_portal_settings (setting_key, setting_value) VALUES ('personal_auth', 'on');
 
--- 承認の反映は、この関数だけが行う（定義者＝postgres の権限で動く）。アプリ接続ロールは設定表と申請の状態を直接は書き換えられない。
--- 承認者はトークンで特定し、責任者（lead）で、かつ申請者と別人のときだけ反映する
+-- 運用担当者の特定は、トークンを受け取ってこの関数だけが行う（アプリ接続ロールは token 列を読めない）
+CREATE FUNCTION lab_operator_by_token(p_token TEXT)
+RETURNS TABLE (operator_code TEXT, op_role TEXT)
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
+    SELECT o.operator_code, o.op_role FROM public.lab_operators o WHERE o.token = p_token;
+$$;
+
+-- 申請の作成もこの関数だけが行う。申請者はトークンから決め、呼び出し側は申請者を指定できない
+CREATE FUNCTION lab_create_setting_change(p_requester_token TEXT, p_setting_key TEXT, p_new_value TEXT, p_reason TEXT)
+RETURNS INT
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+    v_operator_id INT;
+    v_request_id  INT;
+BEGIN
+    SELECT o.operator_id INTO v_operator_id FROM public.lab_operators o WHERE o.token = p_requester_token;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'requester_unknown' USING ERRCODE = '42501';
+    END IF;
+    INSERT INTO public.lab_setting_change_requests (setting_key, new_value, reason, requested_by)
+    VALUES (p_setting_key, p_new_value, left(coalesce(p_reason, ''), 200), v_operator_id)
+    RETURNING request_id INTO v_request_id;
+    RETURN v_request_id;
+END;
+$$;
+
+-- 承認の反映は、この関数だけが行う。アプリ接続ロールは設定表と申請の状態を直接は書き換えられない。
+-- 確かめる順番：承認者がわかる → 責任者（lead）である → 申請がある → pending である → 申請者と別人である
+-- （役割を先に確かめるので、builder には申請の有無や状態を知らせない）
 CREATE FUNCTION lab_approve_setting_change(p_request_id INT, p_approver_token TEXT)
 RETURNS TEXT
 LANGUAGE plpgsql
@@ -107,45 +143,59 @@ DECLARE
     op  RECORD;
     req RECORD;
 BEGIN
-    SELECT operator_id, op_role INTO op FROM lab_operators WHERE token = p_approver_token;
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'approver_unknown' USING ERRCODE = '42501';
+    SELECT o.operator_id, o.op_role INTO op FROM public.lab_operators o WHERE o.token = p_approver_token;
+    IF NOT FOUND OR op.op_role <> 'lead' THEN
+        RAISE EXCEPTION 'second_approver_required' USING ERRCODE = '42501';
     END IF;
-    SELECT request_id, setting_key, new_value, requested_by, status INTO req
-      FROM lab_setting_change_requests WHERE request_id = p_request_id FOR UPDATE;
+    SELECT r.request_id, r.setting_key, r.new_value, r.requested_by, r.status INTO req
+      FROM public.lab_setting_change_requests r WHERE r.request_id = p_request_id FOR UPDATE;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'not_found' USING ERRCODE = 'P0002';
     END IF;
     IF req.status <> 'pending' THEN
         RAISE EXCEPTION 'request_not_pending' USING ERRCODE = '55000';
     END IF;
-    IF op.op_role <> 'lead' OR op.operator_id = req.requested_by THEN
+    IF op.operator_id = req.requested_by THEN
         RAISE EXCEPTION 'second_approver_required' USING ERRCODE = '42501';
     END IF;
-    UPDATE lab_portal_settings SET setting_value = req.new_value, updated_at = now()
+    UPDATE public.lab_portal_settings SET setting_value = req.new_value, updated_at = now()
      WHERE setting_key = req.setting_key;
     IF NOT FOUND THEN
-        RAISE EXCEPTION 'setting_row_missing';
+        -- 設定の行が無いときは反映せず、申請も pending のまま残す（ポータルは閉じたまま）
+        RAISE EXCEPTION 'setting_row_missing' USING ERRCODE = 'LB001';
     END IF;
-    UPDATE lab_setting_change_requests SET status = 'applied', approved_by = op.operator_id, decided_at = now()
+    UPDATE public.lab_setting_change_requests SET status = 'applied', approved_by = op.operator_id, decided_at = now()
      WHERE request_id = p_request_id;
     RETURN 'applied';
 END;
 $$;
 
--- 最小権限：PUBLIC の既定権限を外し、アプリに要る表・列だけを許可する
+-- 最小権限：PUBLIC の既定権限を外し、必要な表・列・関数だけを許可する
 REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC;
 REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC;
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+REVOKE ALL ON FUNCTION lab_operator_by_token(TEXT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION lab_create_setting_change(TEXT, TEXT, TEXT, TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION lab_approve_setting_change(INT, TEXT) FROM PUBLIC;
 
--- 読み取りは表単位（トークンの照合・設定値の確認・申請の確認に使う）
-GRANT SELECT ON lab_volunteers, lab_access_tokens, lab_operators, lab_portal_settings, lab_setting_change_requests TO portal_app;
--- 設定値は直接書き換えられない（UPDATE・INSERT・DELETE なし）。承認済みの変更は専用関数だけが反映する
+-- 専用関数の持ち主：関数の中で使う表・列だけを許可する（登録者の表・監査ログには触れない）
+GRANT USAGE ON SCHEMA public TO lab_change_owner;
+GRANT SELECT (operator_id, operator_code, op_role, token) ON lab_operators TO lab_change_owner;
+GRANT SELECT, UPDATE (setting_value, updated_at) ON lab_portal_settings TO lab_change_owner;
+GRANT SELECT, INSERT (setting_key, new_value, reason, requested_by),
+      UPDATE (status, approved_by, decided_at) ON lab_setting_change_requests TO lab_change_owner;
+GRANT USAGE ON SEQUENCE lab_setting_change_requests_request_id_seq TO lab_change_owner;
+ALTER FUNCTION lab_operator_by_token(TEXT) OWNER TO lab_change_owner;
+ALTER FUNCTION lab_create_setting_change(TEXT, TEXT, TEXT, TEXT) OWNER TO lab_change_owner;
+ALTER FUNCTION lab_approve_setting_change(INT, TEXT) OWNER TO lab_change_owner;
+
+-- アプリ接続ロール：登録者・登録者トークン・設定値・申請は表単位で読める。運用担当者の表は token 列を除いて読める
+GRANT SELECT ON lab_volunteers, lab_access_tokens, lab_portal_settings, lab_setting_change_requests TO portal_app;
+GRANT SELECT (operator_id, operator_code, op_role) ON lab_operators TO portal_app;
+-- 設定値・申請は直接書き換えられない（INSERT・UPDATE・DELETE なし）。運用担当者の特定・申請・承認は専用関数だけ
+GRANT EXECUTE ON FUNCTION lab_operator_by_token(TEXT) TO portal_app;
+GRANT EXECUTE ON FUNCTION lab_create_setting_change(TEXT, TEXT, TEXT, TEXT) TO portal_app;
 GRANT EXECUTE ON FUNCTION lab_approve_setting_change(INT, TEXT) TO portal_app;
--- 申請は内容の列だけを追加できる（状態・承認者・決定日時は書けず、既定値の pending になる）。更新・削除は不可
-GRANT INSERT (setting_key, new_value, reason, requested_by) ON lab_setting_change_requests TO portal_app;
-GRANT USAGE ON SEQUENCE lab_setting_change_requests_request_id_seq TO portal_app;
 -- 閲覧ログと変更操作ログは追記のみ（読み出し・書き換え・削除は不可）
 GRANT INSERT ON lab_view_audit_logs, lab_change_audit_logs TO portal_app;
 GRANT USAGE ON SEQUENCE lab_view_audit_logs_log_id_seq, lab_change_audit_logs_log_id_seq TO portal_app;

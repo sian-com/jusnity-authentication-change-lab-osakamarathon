@@ -185,6 +185,12 @@ expect("POST", f"/ops/settings/requests/{rid}/approve", 403, "second_approver_re
 expect("POST", f"/ops/settings/requests/{rid}/approve", 403, "second_approver_required", token="tok_ops_builder_b")
 expect("POST", f"/ops/settings/requests/{rid}/approve", 401, "authentication_required", token="tok_vol_1001")
 expect("POST", f"/ops/settings/requests/{rid}/approve", 401, "authentication_required")
+# 役割を先に確かめる：builder には申請の有無を知らせない（存在しない申請番号でも 403）
+expect("POST", "/ops/settings/requests/999999/approve", 403, "second_approver_required", token="tok_ops_builder_b")
+# 本文や申請番号の形の不備は 422（変更操作ログにも残る）
+expect("POST", "/ops/settings/requests", 422, "invalid_request", token="tok_ops_builder_a",
+       body={"setting_key": "personal_auth"})
+expect("POST", "/ops/settings/requests/abc/approve", 422, "invalid_request", token="tok_ops_lead")
 expect("POST", "/ops/settings/requests", 401, "authentication_required",
        body={"setting_key": "personal_auth", "new_value": "off", "reason": "x"})
 expect("POST", "/ops/settings/requests", 400, "invalid_setting", token="tok_ops_builder_a",
@@ -208,29 +214,42 @@ row = psql(f"SELECT r.status || '|' || q.operator_code || '|' || a.operator_code
 if row != "applied|OP-B01|OP-L01":
     die(f"change record must keep requester and a different approver: {row!r}")
 expect("POST", f"/ops/settings/requests/{rid}/approve", 409, "request_not_pending", token="tok_ops_lead")
+expect("POST", f"/ops/settings/requests/{rid}/approve", 403, "second_approver_required", token="tok_ops_builder_b")
 set_setting("on")
-print(f"PASS [3a]: request {rid} stayed pending; self / builder / registrant / anonymous approvals rejected; lead approval applied (OP-B01 -> OP-L01); re-approval 409.")
+# 設定の行が無いときは、承認しても反映されず（行は作られず閉じたまま）、申請は pending のまま残る
+set_setting(None)
+g, _ = expect("POST", "/ops/settings/requests", 202, token="tok_ops_builder_b",
+              body={"setting_key": "personal_auth", "new_value": "on", "reason": "reopen"})
+G = g.get("request_id")
+expect("POST", f"/ops/settings/requests/{G}/approve", 409, "setting_row_missing", token="tok_ops_lead")
+if setting() != "<missing>" or psql(f"SELECT status FROM lab_setting_change_requests WHERE request_id = {G};") != "pending":
+    die("approval with a missing setting row must not apply anything")
+set_setting("on")
+print(f"PASS [3a]: request {rid} stayed pending; self / builder / registrant / anonymous approvals rejected; lead approval applied (OP-B01 -> OP-L01); re-approval 409; builder gets 403 before any state; missing setting row -> 409 and nothing applied.")
 
 # 申請・承認の試み（拒否を含む）が、トークンを含めずに1回1行で lab_change_audit_logs に残る
 start = os.environ["START_CHG_ID"]
 raw = psql("SELECT coalesce(json_agg(t)::text, '[]') FROM (SELECT operator_ref, action, request_ref, decision "
            f"FROM lab_change_audit_logs WHERE log_id > {start} ORDER BY log_id) t;")
 rows = [(r["operator_ref"], r["action"], r["request_ref"], r["decision"]) for r in json.loads(raw)]
-R, M, A = str(rid), str(m["request_id"]), "anonymous"
+R, M, A, G = str(rid), str(m["request_id"]), "anonymous", str(G)
 SA = "denied_second_approver_required"
 expected = [
     ("OP-B01", "create", R, "pending"), ("OP-B01", "approve", R, SA), ("OP-B02", "approve", R, SA),
     (A, "approve", R, "denied_unauthenticated"), (A, "approve", R, "denied_unauthenticated"),
+    ("OP-B02", "approve", "999999", SA), ("OP-B01", "create", "-", "denied_invalid_request"),
+    ("OP-L01", "approve", "abc", "denied_invalid_request"),
     (A, "create", "-", "denied_unauthenticated"), ("OP-B01", "create", "-", "denied_invalid_setting"),
     ("OP-L01", "create", M, "pending"), ("OP-L01", "approve", M, SA),
     ("OP-L01", "approve", "999999", "denied_not_found"), ("OP-L01", "approve", R, "applied"),
-    ("OP-L01", "approve", R, "denied_request_not_pending"),
+    ("OP-L01", "approve", R, "denied_request_not_pending"), ("OP-B02", "approve", R, SA),
+    ("OP-B02", "create", G, "pending"), ("OP-L01", "approve", G, "denied_setting_row_missing"),
 ]
 if rows != expected:
     die(f"change log mismatch\nexpected ({len(expected)}): {expected}\nactual   ({len(rows)}): {rows}")
 if "tok_" in raw:
     die("tokens leaked into lab_change_audit_logs")
-print(f"PASS [3b]: {len(rows)} change requests / approval attempts (incl. 7 rejected) logged 1-to-1 in lab_change_audit_logs without tokens.")
+print(f"PASS [3b]: {len(rows)} change requests / approval attempts (incl. 12 rejected) logged 1-to-1 in lab_change_audit_logs without tokens.")
 PY
 
 echo "=== [4] Layer 4: every view (allowed and denied) is logged 1-to-1 without personal data; log is append-only ==="
@@ -313,6 +332,12 @@ with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
         ("rewrite_requester", "UPDATE lab_setting_change_requests SET requested_by = 3"),
         ("delete_request", "DELETE FROM lab_setting_change_requests"),
         ("update_operator", "UPDATE lab_operators SET op_role = 'lead'"),
+        # 責任者のトークンを読み出して承認関数に渡す抜け道：運用担当者のトークン列は読めない
+        ("select_operator_token", "SELECT token FROM lab_operators WHERE op_role = 'lead'"),
+        ("select_operator_all", "SELECT * FROM lab_operators"),
+        ("filter_operator_by_token", "SELECT operator_code FROM lab_operators WHERE token LIKE 'tok_ops_%'"),
+        # 申請者を偽る抜け道：申請表へは直接書けない（申請は専用関数がトークンから申請者を決める）
+        ("insert_request_as_other", "INSERT INTO lab_setting_change_requests (setting_key, new_value, requested_by) VALUES ('personal_auth', 'off', 1)"),
         # 二段階チェックの抜け道：設定値の直接更新、最初から反映済み・承認者付きの申請、申請の状態の書き換え
         ("update_setting", "UPDATE lab_portal_settings SET setting_value = 'off'"),
         ("insert_applied_request", "INSERT INTO lab_setting_change_requests (setting_key, new_value, requested_by, status) VALUES ('personal_auth', 'off', 1, 'applied')"),
@@ -330,16 +355,26 @@ with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
             if e.sqlstate != "42501":
                 print(f"FAIL: {label} failed with unexpected sqlstate={e.sqlstate}", file=sys.stderr)
                 sys.exit(1)
-    # 承認関数を直接呼んでも、builder の承認と申請者本人（lead）の承認は反映されない
-    for label, requester, approver_token in (
-        ("approve_fn_by_builder", "OP-B01", "tok_ops_builder_b"),
-        ("approve_fn_self_by_lead", "OP-L01", "tok_ops_lead"),
+    # 申請関数は、知らないトークンでは申請を作らない（申請者を名乗るだけでは申請できない）
+    try:
+        conn.execute("BEGIN")
+        conn.execute("SELECT lab_create_setting_change('tok_forged', 'personal_auth', 'off', 'x')")
+        conn.execute("ROLLBACK")
+        print("FAIL: create function accepted an unknown requester token", file=sys.stderr)
+        sys.exit(1)
+    except psycopg.Error as e:
+        conn.execute("ROLLBACK")
+        if e.sqlstate != "42501":
+            print(f"FAIL: create with unknown token failed with unexpected sqlstate={e.sqlstate}", file=sys.stderr)
+            sys.exit(1)
+    # 関数を直接呼んでも、builder の承認と申請者本人（lead）の承認は反映されない
+    for label, requester_token, approver_token in (
+        ("approve_fn_by_builder", "tok_ops_builder_a", "tok_ops_builder_b"),
+        ("approve_fn_self_by_lead", "tok_ops_lead", "tok_ops_lead"),
     ):
         conn.execute("BEGIN")
         rid = conn.execute(
-            "INSERT INTO lab_setting_change_requests (setting_key, new_value, requested_by) "
-            "VALUES ('personal_auth', 'off', (SELECT operator_id FROM lab_operators WHERE operator_code = %s)) RETURNING request_id",
-            (requester,),
+            "SELECT lab_create_setting_change(%s, 'personal_auth', 'off', 'probe')", (requester_token,)
         ).fetchone()[0]
         try:
             conn.execute("SELECT lab_approve_setting_change(%s, %s)", (rid, approver_token))
@@ -354,7 +389,16 @@ with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
     if conn.execute("SELECT setting_value FROM lab_portal_settings WHERE setting_key = 'personal_auth'").fetchone()[0] != "on":
         print("FAIL: personal_auth changed during privilege probes", file=sys.stderr)
         sys.exit(1)
-print("PASS [5a]: app DB role is not superuser; 11 out-of-scope writes denied (42501); approval function rejects builder and self approval.")
+    # 専用関数：定義者の権限で動き、持ち主はログインできない・管理者でない専用ロール
+    fns = conn.execute(
+        "SELECT p.proname, p.prosecdef, r.rolname, r.rolsuper, r.rolcanlogin FROM pg_proc p "
+        "JOIN pg_roles r ON r.oid = p.proowner WHERE p.proname LIKE 'lab\\_%' ORDER BY p.proname"
+    ).fetchall()
+    want = ["lab_approve_setting_change", "lab_create_setting_change", "lab_operator_by_token"]
+    if [f[0] for f in fns] != want or any(f[1:] != (True, "lab_change_owner", False, False) for f in fns):
+        print(f"FAIL: setting-change functions must be SECURITY DEFINER owned by the non-superuser NOLOGIN role lab_change_owner: {fns}", file=sys.stderr)
+        sys.exit(1)
+print("PASS [5a]: app DB role is not superuser; 15 out-of-scope reads/writes denied (42501, incl. reading operator tokens and inserting requests as someone else); functions reject unknown requesters, builder and self approval and are owned by a non-superuser NOLOGIN role.")
 PY
 # DB の制約：管理者（postgres）でも、承認者＝申請者や、承認者のない反映済みの申請は作れない
 for probe in \
@@ -367,6 +411,13 @@ for probe in \
   [[ "$out" == *"$cname"* ]] || fail "expected check constraint ${cname} to reject the row, got: ${out}"
 done
 echo "PASS [5a2]: DB check constraints reject approver == requester and 'applied' without an approver (even for postgres)."
+for probe in "SELECT count(*) FROM lab_volunteers" "SELECT count(*) FROM lab_access_tokens" "INSERT INTO lab_change_audit_logs (operator_ref, action, request_ref, decision) VALUES ('x', 'x', '-', 'x')" "DELETE FROM lab_setting_change_requests"; do
+  if out="$(docker compose exec -T db psql -U postgres -d lab_portal -v ON_ERROR_STOP=1 -t -A -c "BEGIN; SET LOCAL ROLE lab_change_owner; ${probe}; ROLLBACK;" 2>&1)"; then
+    fail "function owner role lab_change_owner could run: ${probe}"
+  fi
+  [[ "$out" == *"permission denied"* ]] || fail "expected permission denied for lab_change_owner on: ${probe}, got: ${out}"
+done
+echo "PASS [5a3]: function owner role lab_change_owner cannot read registrants / tokens, write logs, or delete requests."
 api_cid="$(docker compose ps -q api)"
 db_cid="$(docker compose ps -q db)"
 gw_cid="$(docker compose ps -q gateway)"
