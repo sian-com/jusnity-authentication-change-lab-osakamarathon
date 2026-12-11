@@ -63,7 +63,7 @@ INSERT INTO lab_volunteers (volunteer_code, full_name, org_name, mobile_phone, e
     ('VOL-1001', '山田 太郎', 'サンプル区地域ボランティア会', '090-0000-0011', 'vol1001@example.invalid', '会場案内'),
     ('VOL-1002', '佐藤 花子', 'サンプル大学 学生会',         '090-0000-0012', 'vol1002@example.invalid', '受付'),
     ('VOL-1003', '鈴木 一郎', 'サンプル工業株式会社',        '090-0000-0013', 'vol1003@example.invalid', '物品配布'),
-    ('VOL-1004', '高橋 美咲', '東京都サンプル区 町会連合',   '090-0000-0014', 'vol1004@example.invalid', '会場案内'),
+    ('VOL-1004', '高橋 美咲', 'サンプル県サンプル区 町会連合', '090-0000-0014', 'vol1004@example.invalid', '会場案内'),
     ('VOL-1005', '田中 健太', 'サンプル高校 ボランティア部', '090-0000-0015', 'vol1005@example.invalid', '救護補助'),
     ('VOL-1006', '伊藤 彩',   '個人参加',                    '090-0000-0016', 'vol1006@example.invalid', '受付');
 
