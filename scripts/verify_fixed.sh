@@ -109,7 +109,9 @@ done
 
 START_MAX_ID="$(PYTHONPATH="$TMP_DIR" python3 -c 'from labcheck import psql, set_setting; set_setting("on"); print(psql("SELECT coalesce(max(log_id), 0) FROM lab_view_audit_logs;"))')"
 [[ "$START_MAX_ID" =~ ^[0-9]+$ ]] || fail "could not read starting audit log id (${START_MAX_ID})"
-export START_MAX_ID
+START_CHG_ID="$(PYTHONPATH="$TMP_DIR" python3 -c 'from labcheck import psql; print(psql("SELECT coalesce(max(log_id), 0) FROM lab_change_audit_logs;"))')"
+[[ "$START_CHG_ID" =~ ^[0-9]+$ ]] || fail "could not read starting change log id (${START_CHG_ID})"
+export START_MAX_ID START_CHG_ID
 
 echo "=== [1] Layer 1: authentication cannot be switched off (fail-closed on 'off', unknown value, missing row) ==="
 PYTHONPATH="$TMP_DIR" python3 - <<'PY'
@@ -167,6 +169,7 @@ PY
 
 echo "=== [3] Layer 3: changing personal_auth needs a second approver with the lead role ==="
 PYTHONPATH="$TMP_DIR" python3 - <<'PY'
+import json, os
 from labcheck import expect, psql, setting, set_setting, die
 
 before = psql("SELECT count(*) FROM lab_setting_change_requests;")
@@ -206,7 +209,28 @@ if row != "applied|OP-B01|OP-L01":
     die(f"change record must keep requester and a different approver: {row!r}")
 expect("POST", f"/ops/settings/requests/{rid}/approve", 409, "request_not_pending", token="tok_ops_lead")
 set_setting("on")
-print(f"PASS [3]: request {rid} stayed pending; self / builder / registrant / anonymous approvals rejected; lead approval applied (OP-B01 -> OP-L01); re-approval 409.")
+print(f"PASS [3a]: request {rid} stayed pending; self / builder / registrant / anonymous approvals rejected; lead approval applied (OP-B01 -> OP-L01); re-approval 409.")
+
+# 申請・承認の試み（拒否を含む）が、トークンを含めずに1回1行で lab_change_audit_logs に残る
+start = os.environ["START_CHG_ID"]
+raw = psql("SELECT coalesce(json_agg(t)::text, '[]') FROM (SELECT operator_ref, action, request_ref, decision "
+           f"FROM lab_change_audit_logs WHERE log_id > {start} ORDER BY log_id) t;")
+rows = [(r["operator_ref"], r["action"], r["request_ref"], r["decision"]) for r in json.loads(raw)]
+R, M, A = str(rid), str(m["request_id"]), "anonymous"
+SA = "denied_second_approver_required"
+expected = [
+    ("OP-B01", "create", R, "pending"), ("OP-B01", "approve", R, SA), ("OP-B02", "approve", R, SA),
+    (A, "approve", R, "denied_unauthenticated"), (A, "approve", R, "denied_unauthenticated"),
+    (A, "create", "-", "denied_unauthenticated"), ("OP-B01", "create", "-", "denied_invalid_setting"),
+    ("OP-L01", "create", M, "pending"), ("OP-L01", "approve", M, SA),
+    ("OP-L01", "approve", "999999", "denied_not_found"), ("OP-L01", "approve", R, "applied"),
+    ("OP-L01", "approve", R, "denied_request_not_pending"),
+]
+if rows != expected:
+    die(f"change log mismatch\nexpected ({len(expected)}): {expected}\nactual   ({len(rows)}): {rows}")
+if "tok_" in raw:
+    die("tokens leaked into lab_change_audit_logs")
+print(f"PASS [3b]: {len(rows)} change requests / approval attempts (incl. 7 rejected) logged 1-to-1 in lab_change_audit_logs without tokens.")
 PY
 
 echo "=== [4] Layer 4: every view (allowed and denied) is logged 1-to-1 without personal data; log is append-only ==="
@@ -250,11 +274,15 @@ import os, sys, psycopg
 with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
     conn.execute("BEGIN")
     conn.execute("INSERT INTO lab_view_audit_logs (viewer_ref, page_kind, subject_ref, decision, returned_count) VALUES ('probe', 'probe', '-', 'probe', 0)")
+    conn.execute("INSERT INTO lab_change_audit_logs (operator_ref, action, request_ref, decision) VALUES ('probe', 'probe', '-', 'probe')")
     conn.execute("ROLLBACK")
     for label, sql in (
         ("audit_select", "SELECT * FROM lab_view_audit_logs LIMIT 1"),
         ("audit_update", "UPDATE lab_view_audit_logs SET decision = 'allowed'"),
         ("audit_delete", "DELETE FROM lab_view_audit_logs"),
+        ("change_log_select", "SELECT * FROM lab_change_audit_logs LIMIT 1"),
+        ("change_log_update", "UPDATE lab_change_audit_logs SET decision = 'applied'"),
+        ("change_log_delete", "DELETE FROM lab_change_audit_logs"),
     ):
         try:
             conn.execute("BEGIN")
@@ -267,10 +295,10 @@ with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
             if e.sqlstate != "42501":
                 print(f"FAIL: {label} failed with unexpected sqlstate={e.sqlstate}", file=sys.stderr)
                 sys.exit(1)
-print("PASS [4b]: app role can INSERT audit rows but SELECT / UPDATE / DELETE are denied (42501).")
+print("PASS [4b]: app role can INSERT view / change log rows but SELECT / UPDATE / DELETE are denied (42501).")
 PY
 
-echo "=== [5] Supporting configuration: DB least privilege, host bindings, non-root API, no API schema page ==="
+echo "=== [5] Supporting configuration: DB least privilege and constraints, network isolation, host bindings, non-root API, no API schema page ==="
 docker compose exec -T api python3 - <<'PY'
 import os, sys, psycopg
 with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
@@ -285,6 +313,11 @@ with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
         ("rewrite_requester", "UPDATE lab_setting_change_requests SET requested_by = 3"),
         ("delete_request", "DELETE FROM lab_setting_change_requests"),
         ("update_operator", "UPDATE lab_operators SET op_role = 'lead'"),
+        # 二段階チェックの抜け道：設定値の直接更新、最初から反映済み・承認者付きの申請、申請の状態の書き換え
+        ("update_setting", "UPDATE lab_portal_settings SET setting_value = 'off'"),
+        ("insert_applied_request", "INSERT INTO lab_setting_change_requests (setting_key, new_value, requested_by, status) VALUES ('personal_auth', 'off', 1, 'applied')"),
+        ("insert_request_with_approver", "INSERT INTO lab_setting_change_requests (setting_key, new_value, requested_by, approved_by) VALUES ('personal_auth', 'off', 1, 3)"),
+        ("update_request_status", "UPDATE lab_setting_change_requests SET status = 'applied', approved_by = requested_by"),
     ):
         try:
             conn.execute("BEGIN")
@@ -297,8 +330,43 @@ with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
             if e.sqlstate != "42501":
                 print(f"FAIL: {label} failed with unexpected sqlstate={e.sqlstate}", file=sys.stderr)
                 sys.exit(1)
-print("PASS [5a]: app DB role is not superuser; 7 out-of-scope writes denied (42501).")
+    # 承認関数を直接呼んでも、builder の承認と申請者本人（lead）の承認は反映されない
+    for label, requester, approver_token in (
+        ("approve_fn_by_builder", "OP-B01", "tok_ops_builder_b"),
+        ("approve_fn_self_by_lead", "OP-L01", "tok_ops_lead"),
+    ):
+        conn.execute("BEGIN")
+        rid = conn.execute(
+            "INSERT INTO lab_setting_change_requests (setting_key, new_value, requested_by) "
+            "VALUES ('personal_auth', 'off', (SELECT operator_id FROM lab_operators WHERE operator_code = %s)) RETURNING request_id",
+            (requester,),
+        ).fetchone()[0]
+        try:
+            conn.execute("SELECT lab_approve_setting_change(%s, %s)", (rid, approver_token))
+            conn.execute("ROLLBACK")
+            print(f"FAIL: {label} applied the change", file=sys.stderr)
+            sys.exit(1)
+        except psycopg.Error as e:
+            conn.execute("ROLLBACK")
+            if e.sqlstate != "42501":
+                print(f"FAIL: {label} failed with unexpected sqlstate={e.sqlstate}", file=sys.stderr)
+                sys.exit(1)
+    if conn.execute("SELECT setting_value FROM lab_portal_settings WHERE setting_key = 'personal_auth'").fetchone()[0] != "on":
+        print("FAIL: personal_auth changed during privilege probes", file=sys.stderr)
+        sys.exit(1)
+print("PASS [5a]: app DB role is not superuser; 11 out-of-scope writes denied (42501); approval function rejects builder and self approval.")
 PY
+# DB の制約：管理者（postgres）でも、承認者＝申請者や、承認者のない反映済みの申請は作れない
+for probe in \
+  "approver_differs_from_requester|INSERT INTO lab_setting_change_requests (setting_key, new_value, requested_by, approved_by, status, decided_at) VALUES ('personal_auth', 'off', 3, 3, 'applied', now());" \
+  "status_matches_approval|INSERT INTO lab_setting_change_requests (setting_key, new_value, requested_by, status) VALUES ('personal_auth', 'off', 1, 'applied');"; do
+  cname="${probe%%|*}"; sql="${probe#*|}"
+  if out="$(docker compose exec -T db psql -U postgres -d lab_portal -v ON_ERROR_STOP=1 -t -A -c "$sql" 2>&1)"; then
+    fail "DB accepted a request row that violates ${cname}"
+  fi
+  [[ "$out" == *"$cname"* ]] || fail "expected check constraint ${cname} to reject the row, got: ${out}"
+done
+echo "PASS [5a2]: DB check constraints reject approver == requester and 'applied' without an approver (even for postgres)."
 api_cid="$(docker compose ps -q api)"
 db_cid="$(docker compose ps -q db)"
 gw_cid="$(docker compose ps -q gateway)"
@@ -315,7 +383,29 @@ b = gw.get("8080/tcp") or []
 if len(b) != 1 or b[0].get("HostIp") != "127.0.0.1" or b[0].get("HostPort") != port or any(v for k, v in gw.items() if k != "8080/tcp"):
     sys.exit(f"FAIL: gateway binding is not strictly 127.0.0.1:{port}: {gw}")
 print(f"PASS [5b]: only the gateway is published, on 127.0.0.1:{port}.")
+
+def nets(cid):
+    return sorted(json.loads(subprocess.check_output(["docker", "inspect", "-f", "{{json .NetworkSettings.Networks}}", cid], text=True)) or {})
+def internal(net):
+    return subprocess.check_output(["docker", "network", "inspect", "-f", "{{.Internal}}", net], text=True).strip() == "true"
+for name, cid in (("db", db_cid), ("api", api_cid)):
+    n = nets(cid)
+    if not n or not all(internal(x) for x in n):
+        sys.exit(f"FAIL: {name} must be attached only to internal networks: {[(x, internal(x)) for x in n]}")
+gw_nets = nets(gw_cid)
+if sum(1 for x in gw_nets if not internal(x)) != 1:
+    sys.exit(f"FAIL: gateway must have exactly one non-internal network: {[(x, internal(x)) for x in gw_nets]}")
+if set(nets(db_cid)) & set(gw_nets):
+    sys.exit("FAIL: gateway shares a network with db")
+print("PASS [5b2]: db and api are only on internal networks (gateway is the only container on a non-internal network and does not reach db).")
 PY
+for svc in db api; do
+  routes="$(docker compose exec -T "$svc" cat /proc/net/route)" || fail "could not read routing table of ${svc}"
+  if printf '%s\n' "$routes" | awk 'NR > 1 && $2 == "00000000" { found = 1 } END { exit found ? 0 : 1 }'; then
+    fail "${svc} has a default route (outbound traffic is possible)"
+  fi
+done
+echo "PASS [5b3]: db and api have no default route (no outbound path)."
 pid1_uid="$(docker compose exec -T api python3 -c 'print([l.split()[1] for l in open("/proc/1/status").read().splitlines() if l.startswith("Uid:")][0])')"
 [[ "$pid1_uid" =~ ^[0-9]+$ && "$pid1_uid" != "0" ]] || fail "api PID 1 runs as root or uid unreadable (uid=${pid1_uid})"
 for p in /openapi.json /docs; do

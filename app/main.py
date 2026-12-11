@@ -4,8 +4,8 @@
 vulnerable-main の4つの弱点を次のように直しています。
   層1 認証：設定値にかかわらず常にトークンを要求し、設定が 'on' 以外なら個人情報を返さず閉じる（fail-closed）
   層2 認可：詳細・一覧ともログイン者本人の情報だけを返す
-  層3 変更管理：設定変更は申請者と別の責任者（lead）が承認するまで反映しない
-  層4 閲覧ログ：許可・拒否のすべてを、個人情報とトークンを含めずに記録する
+  層3 変更管理：設定変更は申請者と別の責任者（lead）が承認するまで反映しない（反映は DB の専用関数だけが行う）
+  層4 閲覧ログ：許可・拒否のすべてを、個人情報とトークンを含めずに記録する（設定変更の申請・承認の試みも別の表に記録する）
 """
 import os
 import re
@@ -78,6 +78,14 @@ def audit(conn, viewer_ref: str, page_kind: str, subject_ref: str, decision: str
         "INSERT INTO lab_view_audit_logs (viewer_ref, page_kind, subject_ref, decision, returned_count) "
         "VALUES (%s, %s, %s, %s, %s)",
         (viewer_ref, page_kind, subject_ref, decision, returned_count),
+    )
+
+
+def change_audit(conn, operator_ref: str, action: str, request_ref: str, decision: str) -> None:
+    """設定変更の操作ログ。運用担当者コードと結果だけを残す（トークンは書かない）。"""
+    conn.execute(
+        "INSERT INTO lab_change_audit_logs (operator_ref, action, request_ref, decision) VALUES (%s, %s, %s, %s)",
+        (operator_ref, action, request_ref, decision),
     )
 
 
@@ -162,16 +170,27 @@ def create_change_request(body: ChangeRequestIn, authorization: Optional[str] = 
     with db() as conn:
         op = current_operator(conn, authorization)
         if not op:
+            change_audit(conn, "anonymous", "create", "-", "denied_unauthenticated")
             return err(401, "authentication_required")
         if body.new_value not in ALLOWED_SETTINGS.get(body.setting_key, set()):
+            change_audit(conn, op["operator_code"], "create", "-", "denied_invalid_setting")
             return err(400, "invalid_setting")
-        # 層3：申請は記録するだけ。本番の設定には、別の責任者が承認するまで反映しない
+        # 層3：申請は記録するだけ（状態は DB の既定値 pending）。本番の設定には、別の責任者が承認するまで反映しない
         rid = conn.execute(
-            "INSERT INTO lab_setting_change_requests (setting_key, new_value, reason, requested_by, status) "
-            "VALUES (%s, %s, %s, %s, 'pending') RETURNING request_id",
+            "INSERT INTO lab_setting_change_requests (setting_key, new_value, reason, requested_by) "
+            "VALUES (%s, %s, %s, %s) RETURNING request_id",
             (body.setting_key, body.new_value, body.reason[:200], op["operator_id"]),
         ).fetchone()["request_id"]
+        change_audit(conn, op["operator_code"], "create", str(rid), "pending")
     return JSONResponse(status_code=202, content={"request_id": rid, "status": "pending"})
+
+
+# 承認関数が返す SQLSTATE と、API の応答の対応
+APPROVE_ERRORS = {
+    "42501": (403, "second_approver_required"),
+    "P0002": (404, "not_found"),
+    "55000": (409, "request_not_pending"),
+}
 
 
 @app.post("/ops/settings/requests/{request_id}/approve")
@@ -179,31 +198,17 @@ def approve_change_request(request_id: int, authorization: Optional[str] = Heade
     with db() as conn:
         op = current_operator(conn, authorization)
         if not op:
+            change_audit(conn, "anonymous", "approve", str(request_id), "denied_unauthenticated")
             return err(401, "authentication_required")
-        with conn.transaction():
-            req = conn.execute(
-                "SELECT request_id, setting_key, new_value, requested_by, status "
-                "FROM lab_setting_change_requests WHERE request_id = %s FOR UPDATE",
-                (request_id,),
-            ).fetchone()
-            if not req:
-                return err(404, "not_found")
-            if req["status"] != "pending":
-                return err(409, "request_not_pending")
-            # 層3：承認できるのは責任者（lead）で、かつ申請者本人ではない人だけ（二段階チェック）
-            if op["op_role"] != "lead" or op["operator_id"] == req["requested_by"]:
-                return err(403, "second_approver_required")
-            if req["new_value"] not in ALLOWED_SETTINGS.get(req["setting_key"], set()):
-                return err(400, "invalid_setting")
-            updated = conn.execute(
-                "UPDATE lab_portal_settings SET setting_value = %s, updated_at = now() WHERE setting_key = %s",
-                (req["new_value"], req["setting_key"]),
-            ).rowcount
-            if updated != 1:
-                raise RuntimeError("setting row missing")
-            conn.execute(
-                "UPDATE lab_setting_change_requests SET status = 'applied', approved_by = %s, decided_at = now() "
-                "WHERE request_id = %s",
-                (op["operator_id"], request_id),
-            )
+        # 層3：承認の条件（lead であること・申請者本人でないこと・pending であること）と反映は、
+        # DB の専用関数（SECURITY DEFINER）が1つのトランザクションで確かめて行う
+        try:
+            conn.execute("SELECT lab_approve_setting_change(%s, %s) AS result", (request_id, bearer(authorization)))
+        except psycopg.Error as e:
+            if e.sqlstate not in APPROVE_ERRORS:
+                raise
+            status, detail = APPROVE_ERRORS[e.sqlstate]
+            change_audit(conn, op["operator_code"], "approve", str(request_id), f"denied_{detail}")
+            return err(status, detail)
+        change_audit(conn, op["operator_code"], "approve", str(request_id), "applied")
     return {"request_id": request_id, "status": "applied"}

@@ -1,5 +1,6 @@
 -- 教材用の架空データ（実在の人物・団体・システムとは関係ありません）
--- hardened-solution: アプリ接続ロールの権限を必要な表・列だけに絞り、監査ログは追記のみにしている
+-- hardened-solution: アプリ接続ロールの書き込みを必要な表・列だけに絞り、設定の反映は条件を確かめる専用関数だけに任せ、
+-- 監査ログ（閲覧・変更操作）は追記のみにしている。読み取り（SELECT）は表単位で許可している
 
 CREATE ROLE portal_app LOGIN PASSWORD 'portal_app_demo_pass';
 
@@ -35,17 +36,24 @@ CREATE TABLE lab_portal_settings (
     updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- 設定変更の申請と承認の記録
+-- 設定変更の申請と承認の記録。二段階チェックの条件は DB の制約でも守る
 CREATE TABLE lab_setting_change_requests (
     request_id   SERIAL PRIMARY KEY,
-    setting_key  TEXT NOT NULL,
-    new_value    TEXT NOT NULL,
+    setting_key  TEXT NOT NULL CHECK (setting_key = 'personal_auth'),
+    new_value    TEXT NOT NULL CHECK (new_value IN ('on', 'off')),
     reason       TEXT NOT NULL DEFAULT '',
     requested_by INT NOT NULL REFERENCES lab_operators (operator_id),
     approved_by  INT REFERENCES lab_operators (operator_id),
-    status       TEXT NOT NULL,
+    status       TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'applied')),
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
-    decided_at   TIMESTAMPTZ
+    decided_at   TIMESTAMPTZ,
+    -- 承認者は申請者と別人
+    CONSTRAINT approver_differs_from_requester CHECK (approved_by IS NULL OR approved_by <> requested_by),
+    -- pending は承認者・決定日時なし、applied は承認者・決定日時あり
+    CONSTRAINT status_matches_approval CHECK (
+        (status = 'pending' AND approved_by IS NULL AND decided_at IS NULL)
+        OR (status = 'applied' AND approved_by IS NOT NULL AND decided_at IS NOT NULL)
+    )
 );
 
 -- 閲覧の監査ログ（誰が・どのページで・誰の情報を・許可/拒否）。main ではアプリが一切書き込まない
@@ -59,11 +67,21 @@ CREATE TABLE lab_view_audit_logs (
     created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- 設定変更の操作ログ（誰が・申請/承認・どの申請に・結果）。拒否された承認の試みも残す
+CREATE TABLE lab_change_audit_logs (
+    log_id       BIGSERIAL PRIMARY KEY,
+    operator_ref TEXT NOT NULL,
+    action       TEXT NOT NULL,
+    request_ref  TEXT NOT NULL,
+    decision     TEXT NOT NULL,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 INSERT INTO lab_volunteers (volunteer_code, full_name, org_name, mobile_phone, email, activity_role) VALUES
     ('VOL-1001', '山田 太郎', 'サンプル区地域ボランティア会', '090-0000-0011', 'vol1001@example.invalid', '会場案内'),
     ('VOL-1002', '佐藤 花子', 'サンプル大学 学生会',         '090-0000-0012', 'vol1002@example.invalid', '受付'),
     ('VOL-1003', '鈴木 一郎', 'サンプル工業株式会社',        '090-0000-0013', 'vol1003@example.invalid', '物品配布'),
-    ('VOL-1004', '高橋 美咲', '東京都サンプル区 町会連合',   '090-0000-0014', 'vol1004@example.invalid', '会場案内'),
+    ('VOL-1004', '高橋 美咲', 'サンプル県サンプル区 町会連合', '090-0000-0014', 'vol1004@example.invalid', '会場案内'),
     ('VOL-1005', '田中 健太', 'サンプル高校 ボランティア部', '090-0000-0015', 'vol1005@example.invalid', '救護補助'),
     ('VOL-1006', '伊藤 彩',   '個人参加',                    '090-0000-0016', 'vol1006@example.invalid', '受付');
 
@@ -77,18 +95,57 @@ INSERT INTO lab_operators (operator_code, op_role, token) VALUES
 
 INSERT INTO lab_portal_settings (setting_key, setting_value) VALUES ('personal_auth', 'on');
 
+-- 承認の反映は、この関数だけが行う（定義者＝postgres の権限で動く）。アプリ接続ロールは設定表と申請の状態を直接は書き換えられない。
+-- 承認者はトークンで特定し、責任者（lead）で、かつ申請者と別人のときだけ反映する
+CREATE FUNCTION lab_approve_setting_change(p_request_id INT, p_approver_token TEXT)
+RETURNS TEXT
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+    op  RECORD;
+    req RECORD;
+BEGIN
+    SELECT operator_id, op_role INTO op FROM lab_operators WHERE token = p_approver_token;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'approver_unknown' USING ERRCODE = '42501';
+    END IF;
+    SELECT request_id, setting_key, new_value, requested_by, status INTO req
+      FROM lab_setting_change_requests WHERE request_id = p_request_id FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'not_found' USING ERRCODE = 'P0002';
+    END IF;
+    IF req.status <> 'pending' THEN
+        RAISE EXCEPTION 'request_not_pending' USING ERRCODE = '55000';
+    END IF;
+    IF op.op_role <> 'lead' OR op.operator_id = req.requested_by THEN
+        RAISE EXCEPTION 'second_approver_required' USING ERRCODE = '42501';
+    END IF;
+    UPDATE lab_portal_settings SET setting_value = req.new_value, updated_at = now()
+     WHERE setting_key = req.setting_key;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'setting_row_missing';
+    END IF;
+    UPDATE lab_setting_change_requests SET status = 'applied', approved_by = op.operator_id, decided_at = now()
+     WHERE request_id = p_request_id;
+    RETURN 'applied';
+END;
+$$;
+
 -- 最小権限：PUBLIC の既定権限を外し、アプリに要る表・列だけを許可する
 REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC;
 REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC;
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+REVOKE ALL ON FUNCTION lab_approve_setting_change(INT, TEXT) FROM PUBLIC;
 
-GRANT SELECT ON lab_volunteers, lab_access_tokens, lab_operators, lab_portal_settings TO portal_app;
--- 設定値はアプリから承認済みの変更を反映するときだけ更新する（行の追加・削除は不可）
-GRANT UPDATE (setting_value, updated_at) ON lab_portal_settings TO portal_app;
--- 申請は追加と状態の更新だけ（申請者・変更内容の書き換えや削除は不可）
-GRANT SELECT, INSERT ON lab_setting_change_requests TO portal_app;
-GRANT UPDATE (status, approved_by, decided_at) ON lab_setting_change_requests TO portal_app;
+-- 読み取りは表単位（トークンの照合・設定値の確認・申請の確認に使う）
+GRANT SELECT ON lab_volunteers, lab_access_tokens, lab_operators, lab_portal_settings, lab_setting_change_requests TO portal_app;
+-- 設定値は直接書き換えられない（UPDATE・INSERT・DELETE なし）。承認済みの変更は専用関数だけが反映する
+GRANT EXECUTE ON FUNCTION lab_approve_setting_change(INT, TEXT) TO portal_app;
+-- 申請は内容の列だけを追加できる（状態・承認者・決定日時は書けず、既定値の pending になる）。更新・削除は不可
+GRANT INSERT (setting_key, new_value, reason, requested_by) ON lab_setting_change_requests TO portal_app;
 GRANT USAGE ON SEQUENCE lab_setting_change_requests_request_id_seq TO portal_app;
--- 閲覧ログは追記のみ（読み出し・書き換え・削除は不可）
-GRANT INSERT ON lab_view_audit_logs TO portal_app;
-GRANT USAGE ON SEQUENCE lab_view_audit_logs_log_id_seq TO portal_app;
+-- 閲覧ログと変更操作ログは追記のみ（読み出し・書き換え・削除は不可）
+GRANT INSERT ON lab_view_audit_logs, lab_change_audit_logs TO portal_app;
+GRANT USAGE ON SEQUENCE lab_view_audit_logs_log_id_seq, lab_change_audit_logs_log_id_seq TO portal_app;
