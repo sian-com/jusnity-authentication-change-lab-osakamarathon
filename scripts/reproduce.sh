@@ -26,17 +26,18 @@ psql_q() {
   docker compose exec -T db psql -U postgres -d lab_portal -v ON_ERROR_STOP=1 -t -A -c "$1"
 }
 
-echo "=== [0] Waiting for ${SERVICE_ID} (vulnerable-main) on ${BASE_URL}/ready ==="
+# ready 判定はサービス識別子だけを見る（variant は見ない）。solution に当てたとき、攻撃そのものが防がれた所で落ちることを確かめるため
+echo "=== [0] Waiting for ${SERVICE_ID} on ${BASE_URL}/ready ==="
 ready_ok=0
 for _ in $(seq 1 40); do
   resp="$(curl -fsS -m 2 "${BASE_URL}/ready" 2>/dev/null || true)"
-  if printf '%s' "$resp" | python3 -c 'import sys,json; d=json.load(sys.stdin); sys.exit(0 if d.get("service")=="jusnity-volunteer-portal-lab" and d.get("variant")=="vulnerable-main" and d.get("volunteers_seeded")==6 else 1)' 2>/dev/null; then
+  if printf '%s' "$resp" | python3 -c 'import sys,json; d=json.load(sys.stdin); sys.exit(0 if d.get("service")=="jusnity-volunteer-portal-lab" and d.get("volunteers_seeded")==6 else 1)' 2>/dev/null; then
     ready_ok=1
     break
   fi
   sleep 1
 done
-[[ "$ready_ok" -eq 1 ]] || fail "${SERVICE_ID} (vulnerable-main) did not become ready on ${BASE_URL} (another service on this port?)"
+[[ "$ready_ok" -eq 1 ]] || fail "${SERVICE_ID} did not become ready on ${BASE_URL} (another service on this port?)"
 
 [[ "$(psql_q "SELECT setting_value FROM lab_portal_settings WHERE setting_key = 'personal_auth';")" == "on" ]] \
   || fail "personal_auth must start as 'on' (run 'docker compose down -v' and start again)"
