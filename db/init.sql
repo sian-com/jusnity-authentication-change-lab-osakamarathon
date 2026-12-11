@@ -1,5 +1,5 @@
 -- 教材用の架空データ（実在の人物・団体・システムとは関係ありません）
--- vulnerable-main: アプリ接続ロールに全表の読み書き・削除権限を広く与えている
+-- hardened-solution: アプリ接続ロールの権限を必要な表・列だけに絞り、監査ログは追記のみにしている
 
 CREATE ROLE portal_app LOGIN PASSWORD 'portal_app_demo_pass';
 
@@ -77,5 +77,18 @@ INSERT INTO lab_operators (operator_code, op_role, token) VALUES
 
 INSERT INTO lab_portal_settings (setting_key, setting_value) VALUES ('personal_auth', 'on');
 
-GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO portal_app;
-GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public TO portal_app;
+-- 最小権限：PUBLIC の既定権限を外し、アプリに要る表・列だけを許可する
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC;
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+
+GRANT SELECT ON lab_volunteers, lab_access_tokens, lab_operators, lab_portal_settings TO portal_app;
+-- 設定値はアプリから承認済みの変更を反映するときだけ更新する（行の追加・削除は不可）
+GRANT UPDATE (setting_value, updated_at) ON lab_portal_settings TO portal_app;
+-- 申請は追加と状態の更新だけ（申請者・変更内容の書き換えや削除は不可）
+GRANT SELECT, INSERT ON lab_setting_change_requests TO portal_app;
+GRANT UPDATE (status, approved_by, decided_at) ON lab_setting_change_requests TO portal_app;
+GRANT USAGE ON SEQUENCE lab_setting_change_requests_request_id_seq TO portal_app;
+-- 閲覧ログは追記のみ（読み出し・書き換え・削除は不可）
+GRANT INSERT ON lab_view_audit_logs TO portal_app;
+GRANT USAGE ON SEQUENCE lab_view_audit_logs_log_id_seq TO portal_app;
